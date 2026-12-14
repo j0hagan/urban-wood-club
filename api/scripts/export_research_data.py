@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Urban Wood Club - Monthly Research Data Export
-================================================
+Urban Wood Club - Quarterly (or whenever) Research Data Export
+================================================================
 
 Exports a snapshot of the tree database to a dated Excel workbook, for
 tracking how many trees Delft has and how many are being felled over time.
 
-USAGE (run from the api/ folder, once a month or whenever you want a fresh
-snapshot):
+USAGE (run from the api/ folder, roughly every 3 months or whenever you want
+a fresh snapshot - re-run the Tier 1/Tier 2 syncs first so this reflects the
+latest data, see exports/README.txt):
 
     cd api
     python3 scripts/export_research_data.py
@@ -18,24 +19,23 @@ Each run creates a new folder at the project root:
         urban-wood-club-<YYYY-MM-DD>.xlsx   3 tabs: All Trees, Felling
                                              Permits, Findings
         summary.json                        machine-readable snapshot, used
-                                             to compute month-over-month
-                                             changes the next time you run
+                                             to compute changes-since-last-
+                                             export the next time you run
                                              this script
 
 Requires openpyxl:  pip3 install openpyxl --break-system-packages
 
-NOTE ON DATA SOURCE: this reads the LOCAL wrangler-dev D1 sqlite file
-directly (the same one `wrangler dev` uses) rather than going through
-`wrangler d1 execute`, because that command needs the Workers runtime
-(workerd), which isn't guaranteed to be available everywhere this script
-might run. Once the app is deployed for real and the live data lives in a
-remote D1 database, swap find_db_path()/the sqlite3.connect() call below for
-a `wrangler d1 execute --remote --json "SELECT * FROM trees"` style fetch
-(via subprocess), keeping everything else the same.
+DATA SOURCE: reads the real production data straight out of the remote D1
+database via `wrangler d1 execute --remote --json`, run as a subprocess from
+this script (so it needs to run somewhere with `npx`/wrangler available and
+you logged in - `npx wrangler login` once if you haven't - plus network
+access to Cloudflare's API). This used to read the local `wrangler dev`
+sqlite file instead (fine for local testing, but never actually reflected
+the live site); swapped over once the site had a real remote database to
+read from, so this now shows what's actually live on urbanwood.club.
 """
 
-import sqlite3
-import glob
+import subprocess
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -48,6 +48,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 API_DIR = SCRIPT_DIR.parent
 PROJECT_ROOT = API_DIR.parent
 EXPORTS_DIR = PROJECT_ROOT / "exports"
+
+# Matches the d1_databases.database_name in api/wrangler.jsonc - not the
+# binding name ("DB"), the actual D1 database name `wrangler` identifies it
+# by on the command line.
+DB_NAME = "urban-wood-club"
 
 HEADER_FILL = PatternFill(start_color="2F5233", end_color="2F5233", fill_type="solid")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
@@ -63,16 +68,47 @@ STATUS_ORDER = [
     ("geweigerd", "Refused"),
 ]
 
+TREES_COLUMNS = [
+    "id", "lat", "lon", "species_nl", "species_lat", "is_monumental", "planted_year",
+    "height_class", "diameter_cm", "neighborhood", "site_type", "management_group",
+    "notes", "source", "source_ref", "updated_at",
+]
+PERMITS_COLUMNS = [
+    "publication_id", "title", "title_en", "status", "review_status", "address",
+    "lat", "lon", "tree_count", "species", "reason", "published_at", "source_url", "created_at",
+]
 
-def find_db_path() -> Path:
-    matches = glob.glob(str(API_DIR / ".wrangler/state/v3/d1/miniflare-D1DatabaseObject/*.sqlite"))
-    if not matches:
+
+def d1_query(sql: str) -> list[dict]:
+    """Runs one SELECT against the real remote D1 database and returns its
+    rows as a list of {column_name: value} dicts - `wrangler d1 execute`'s
+    own --json output shape, one level unwrapped (it wraps one such list per
+    statement; this script only ever sends one statement per call)."""
+    result = subprocess.run(
+        ["npx", "wrangler", "d1", "execute", DB_NAME, "--remote", "--json", "--command", sql],
+        cwd=str(API_DIR),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
         raise SystemExit(
-            "Could not find the local D1 sqlite file under api/.wrangler/.\n"
-            "Run `wrangler dev` at least once first (it creates this file on\n"
-            "first start), then re-run this export."
+            "wrangler d1 execute failed running:\n"
+            f"  {sql}\n\n"
+            "Make sure you're logged in (`npx wrangler login`) and running this "
+            "script from inside the api/ folder (or that cwd resolves there).\n\n"
+            f"{result.stderr}"
         )
-    return Path(matches[0])
+    stdout = result.stdout
+    # wrangler can print an update-notice or other banner line before the
+    # actual JSON even with --json set - find where the real JSON array
+    # starts rather than assuming stdout is pure JSON.
+    start = stdout.find("[")
+    if start == -1:
+        raise SystemExit(
+            f"Could not find JSON in wrangler's output for query:\n  {sql}\n\n{stdout}"
+        )
+    data = json.loads(stdout[start:])
+    return data[0]["results"]
 
 
 def style_header_row(ws, ncols):
@@ -92,48 +128,43 @@ def autosize_columns(ws, max_width=60):
         ws.column_dimensions[col_letter].width = min(max(length + 2, 10), max_width)
 
 
-def export_trees(ws, cur):
+def export_trees(ws):
     headers = ["ID", "Latitude", "Longitude", "Species (NL)", "Species (Latin)",
                "Monumental", "Planted Year", "Height Class", "Diameter (cm)",
                "Neighborhood", "Site Type", "Management Group", "Notes",
                "Source", "Source Ref", "Updated At"]
     ws.append(headers)
-    cur.execute("""
-        SELECT id, lat, lon, species_nl, species_lat, is_monumental, planted_year,
-               height_class, diameter_cm, neighborhood, site_type, management_group,
-               notes, source, source_ref, updated_at
-        FROM trees
-        ORDER BY neighborhood, species_nl
-    """)
+    rows = d1_query(
+        f"SELECT {', '.join(TREES_COLUMNS)} FROM trees ORDER BY neighborhood, species_nl"
+    )
     n = 0
-    for row in cur.fetchall():
-        row = list(row)
-        row[5] = "Yes" if row[5] else "No"
-        ws.append(row)
+    for row in rows:
+        values = [row.get(c) for c in TREES_COLUMNS]
+        values[5] = "Yes" if values[5] else "No"
+        ws.append(values)
         n += 1
     style_header_row(ws, len(headers))
     autosize_columns(ws)
     return n
 
 
-def export_permits(ws, cur):
+def export_permits(ws):
     headers = ["Publication ID", "Title (NL)", "Title (EN)", "Status (NL)", "Status (EN)",
                "Review Status", "Address", "Latitude", "Longitude", "Tree Count",
                "Species (reported)", "Reason for Felling", "Published At",
                "Source URL", "Created At"]
     ws.append(headers)
-    cur.execute("""
-        SELECT publication_id, title, title_en, status, review_status, address,
-               lat, lon, tree_count, species, reason, published_at, source_url, created_at
-        FROM felling_permits
-        ORDER BY published_at DESC
-    """)
+    rows = d1_query(
+        f"SELECT {', '.join(PERMITS_COLUMNS)} FROM felling_permits ORDER BY published_at DESC"
+    )
     n = 0
     stats = {"aangevraagd": 0, "verleend": 0, "geweigerd": 0, "other": 0}
     trees_by_status = {"aangevraagd": 0, "verleend": 0, "geweigerd": 0, "other": 0}
-    for row in cur.fetchall():
+    for row in rows:
         (pub_id, title, title_en, status, review_status, address, lat, lon,
-         tree_count, species, reason, published_at, source_url, created_at) = row
+         tree_count, species, reason, published_at, source_url, created_at) = (
+            row.get(c) for c in PERMITS_COLUMNS
+        )
         status_en = STATUS_EN.get(status, status)
         ws.append([pub_id, title, title_en, status, status_en, review_status, address,
                    lat, lon, tree_count, species, reason, published_at, source_url, created_at])
@@ -146,21 +177,19 @@ def export_permits(ws, cur):
     return n, stats, trees_by_status
 
 
-def gather_tree_stats(cur):
-    cur.execute("SELECT count(*) FROM trees")
-    total = cur.fetchone()[0]
-    cur.execute("SELECT count(*) FROM trees WHERE is_monumental = 1")
-    monumental = cur.fetchone()[0]
-    cur.execute("""
-        SELECT COALESCE(neighborhood, '(unknown)'), count(*)
+def gather_tree_stats():
+    total = d1_query("SELECT count(*) as c FROM trees")[0]["c"]
+    monumental = d1_query("SELECT count(*) as c FROM trees WHERE is_monumental = 1")[0]["c"]
+    by_neighborhood_rows = d1_query("""
+        SELECT COALESCE(neighborhood, '(unknown)') as name, count(*) as c
         FROM trees GROUP BY neighborhood ORDER BY count(*) DESC
     """)
-    by_neighborhood = cur.fetchall()
-    cur.execute("""
-        SELECT COALESCE(species_nl, '(unknown)'), count(*)
+    by_neighborhood = [(r["name"], r["c"]) for r in by_neighborhood_rows]
+    by_species_rows = d1_query("""
+        SELECT COALESCE(species_nl, '(unknown)') as name, count(*) as c
         FROM trees GROUP BY species_nl ORDER BY count(*) DESC LIMIT 15
     """)
-    by_species = cur.fetchall()
+    by_species = [(r["name"], r["c"]) for r in by_species_rows]
     return {
         "total": total,
         "monumental": monumental,
@@ -284,19 +313,15 @@ def main():
     out_dir = EXPORTS_DIR / run_date
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    db_path = find_db_path()
-    con = sqlite3.connect(db_path)
-    cur = con.cursor()
-
     wb = Workbook()
     ws_trees = wb.active
     ws_trees.title = "All Trees (Tier 1)"
-    tree_count = export_trees(ws_trees, cur)
+    tree_count = export_trees(ws_trees)
 
     ws_permits = wb.create_sheet("Felling Permits (Tier 2)")
-    permit_count, permit_stats, trees_by_status = export_permits(ws_permits, cur)
+    permit_count, permit_stats, trees_by_status = export_permits(ws_permits)
 
-    tree_stats = gather_tree_stats(cur)
+    tree_stats = gather_tree_stats()
     prev = find_previous_summary(run_date)
 
     ws_findings = wb.create_sheet("Findings")
@@ -316,9 +341,7 @@ def main():
     with open(out_dir / "summary.json", "w") as f:
         json.dump(summary, f, indent=2)
 
-    con.close()
-
-    print(f"Exported {tree_count} trees and {permit_count} felling permits.")
+    print(f"Exported {tree_count} trees and {permit_count} felling permits (live production data).")
     print(f"Workbook: {xlsx_path}")
     if prev:
         print(f"Compared against previous export from {prev['run_date']}.")
