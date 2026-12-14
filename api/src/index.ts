@@ -705,6 +705,112 @@ app.post('/api/admin/inventory/:id/photo', async (c) => {
   return c.json({ ok: true })
 })
 
+// --- Research export archive (Excel exports + historical map snapshots) ---
+// Each run of api/scripts/export_research_data.py registers itself here:
+// the .xlsx goes into the PHOTOS bucket (reused rather than provisioning a
+// second bucket) under exports/<date>/..., and a compact trees/permits
+// JSON snapshot goes alongside it under snapshots/<date>/... so the map's
+// timeline feature (TreeMap.tsx) can fetch and diff against a past point in
+// time without parsing the whole workbook client-side. export_snapshots
+// just tracks the metadata - one row per date, upserted on snapshot_date so
+// re-running the same day's export doesn't duplicate (see schema.sql).
+app.post('/api/admin/snapshots', async (c) => {
+  const unauthorized = requireAdmin(c)
+  if (unauthorized) return unauthorized
+  const form = await c.req.formData()
+  const date = String(form.get('date') ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return c.json({ error: 'date must be YYYY-MM-DD' }, 400)
+
+  const xlsx = form.get('xlsx')
+  const treesFile = form.get('trees')
+  const permitsFile = form.get('permits')
+  if (!(xlsx instanceof File)) return c.json({ error: 'missing xlsx file' }, 400)
+  if (!(treesFile instanceof File) || !(permitsFile instanceof File)) {
+    return c.json({ error: 'missing trees/permits snapshot json' }, 400)
+  }
+
+  const treesJson = await treesFile.text()
+  const permitsJson = await permitsFile.text()
+  let treeCount: number, permitCount: number
+  try {
+    const treesParsed = JSON.parse(treesJson)
+    const permitsParsed = JSON.parse(permitsJson)
+    if (!Array.isArray(treesParsed) || !Array.isArray(permitsParsed)) throw new Error('not arrays')
+    treeCount = treesParsed.length
+    permitCount = permitsParsed.length
+  } catch {
+    return c.json({ error: 'trees/permits must be valid JSON arrays' }, 400)
+  }
+
+  const xlsxKey = `exports/${date}/urban-wood-club-${date}.xlsx`
+  const treesKey = `snapshots/${date}/trees.json`
+  const permitsKey = `snapshots/${date}/permits.json`
+  await c.env.PHOTOS.put(xlsxKey, await xlsx.arrayBuffer(), {
+    httpMetadata: { contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+  })
+  await c.env.PHOTOS.put(treesKey, treesJson, { httpMetadata: { contentType: 'application/json' } })
+  await c.env.PHOTOS.put(permitsKey, permitsJson, { httpMetadata: { contentType: 'application/json' } })
+
+  const now = new Date().toISOString()
+  await c.env.DB.prepare(
+    `INSERT INTO export_snapshots (id, snapshot_date, tree_count, permit_count, xlsx_key, trees_key, permits_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(snapshot_date) DO UPDATE SET
+       tree_count = excluded.tree_count, permit_count = excluded.permit_count,
+       xlsx_key = excluded.xlsx_key, trees_key = excluded.trees_key, permits_key = excluded.permits_key`
+  )
+    .bind(crypto.randomUUID(), date, treeCount, permitCount, xlsxKey, treesKey, permitsKey, now)
+    .run()
+
+  return c.json({ ok: true, date, tree_count: treeCount, permit_count: permitCount })
+})
+
+// Public: every archived export, oldest first - backs both the public
+// /archive page (download links, see app/src/Archive.tsx) and the map's
+// timeline date-picker (Sidebar.tsx/TreeMap.tsx). Deliberately not
+// admin-gated - these are the same research snapshots exports/README.txt
+// has always produced, just hosted centrally instead of only sitting on
+// one person's laptop.
+app.get('/api/archive', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT snapshot_date, tree_count, permit_count, created_at FROM export_snapshots ORDER BY snapshot_date ASC`
+  ).all()
+  return c.json(results)
+})
+
+app.get('/api/archive/:date/xlsx', async (c) => {
+  const date = c.req.param('date')
+  const row = await c.env.DB.prepare('SELECT xlsx_key FROM export_snapshots WHERE snapshot_date = ?')
+    .bind(date)
+    .first<{ xlsx_key: string }>()
+  if (!row) return c.notFound()
+  const obj = await c.env.PHOTOS.get(row.xlsx_key)
+  if (!obj) return c.notFound()
+  return new Response(obj.body, {
+    headers: {
+      'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'content-disposition': `attachment; filename="urban-wood-club-${date}.xlsx"`,
+    },
+  })
+})
+
+// The historical trees/permits snapshot for one archived date - what the
+// map's timeline control diffs the live /api/trees + /api/permits data
+// against (see TreeMap.tsx's historicalDate prop). Shaped to match what
+// those two live endpoints already return, so the frontend can reuse the
+// same Tree/Permit types for both.
+app.get('/api/archive/:date/snapshot', async (c) => {
+  const date = c.req.param('date')
+  const row = await c.env.DB.prepare('SELECT trees_key, permits_key FROM export_snapshots WHERE snapshot_date = ?')
+    .bind(date)
+    .first<{ trees_key: string; permits_key: string }>()
+  if (!row) return c.notFound()
+  const [treesObj, permitsObj] = await Promise.all([c.env.PHOTOS.get(row.trees_key), c.env.PHOTOS.get(row.permits_key)])
+  const trees = treesObj ? JSON.parse(await treesObj.text()) : []
+  const permits = permitsObj ? JSON.parse(await permitsObj.text()) : []
+  return c.json({ date, trees, permits })
+})
+
 // Manual sync triggers - Cron Triggers can't be fired on demand from
 // `wrangler dev`, so these make Tier 1/2 testable locally without waiting
 // for the daily schedule. Same admin auth as the review endpoints.

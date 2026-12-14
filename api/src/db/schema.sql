@@ -124,3 +124,25 @@ CREATE TABLE IF NOT EXISTS ingestion_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Research-export archive (api/scripts/export_research_data.py), added
+-- 2026-12-14 - one row per dated snapshot, metadata only. The actual
+-- .xlsx and the trees/permits JSON used by the map's timeline feature
+-- (TreeMap.tsx) live in the PHOTOS R2 bucket (reused rather than
+-- provisioning a separate bucket - there's no meaningful access-pattern
+-- difference yet to justify one) under exports/<date>/... and
+-- snapshots/<date>/... respectively. snapshot_date is UNIQUE so re-running
+-- an export on the same day upserts in place instead of duplicating - see
+-- POST /api/admin/snapshots in api/src/index.ts.
+CREATE TABLE IF NOT EXISTS export_snapshots (
+  id TEXT PRIMARY KEY,
+  snapshot_date TEXT NOT NULL UNIQUE,  -- 'YYYY-MM-DD'
+  tree_count INTEGER NOT NULL,
+  permit_count INTEGER NOT NULL,
+  xlsx_key TEXT NOT NULL,
+  trees_key TEXT NOT NULL,
+  permits_key TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_export_snapshots_date ON export_snapshots(snapshot_date);

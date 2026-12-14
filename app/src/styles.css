@@ -156,6 +156,36 @@ body {
 }
 .layer-subrow .swatch { width: 8px; height: 8px; }
 
+/* Timeline feature (Sidebar.tsx) - the "Compare the map to:" date picker,
+   its diff summary line, and the link out to the full /archive page.
+   Lives in its own section, same h2/hint conventions as .layers-section
+   above it. */
+.timeline-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
+}
+.timeline-picker select {
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+}
+.timeline-diff { display: flex; flex-direction: column; gap: 4px; }
+.timeline-diff .swatch { width: 9px; height: 9px; margin-right: 2px; }
+.timeline-archive-link {
+  display: inline-block;
+  font-size: 0.78rem;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .report-btn, .wizard-actions button {
   font: inherit;
   font-weight: 600;
@@ -224,6 +254,27 @@ body {
   z-index: 5;
 }
 .banner.success { background: var(--green); }
+/* Timeline feature - shown over the map while a historical date is
+   selected (App.tsx). Wider than a plain .banner since it also carries
+   the "Back to live" button. */
+.timeline-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #2f80ed;
+}
+.timeline-back-btn {
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 3px;
+  border: 1px solid var(--paper);
+  background: transparent;
+  color: var(--paper);
+  cursor: pointer;
+}
+.timeline-back-btn:hover { background: var(--paper); color: var(--ink); }
 
 .wizard {
   position: absolute;
@@ -1026,4 +1077,58 @@ body {
   justify-content: center;
   padding: 0;
 }
+
+/* Public /archive page (Archive.tsx) - a plain standalone page, same
+   spirit as .admin-header/.wip-page above (full-width, not the
+   sidebar+map layout), listing every dated research export with a
+   download link. */
+.archive-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 48px 24px 80px;
+}
+.archive-header h1 {
+  font-family: "Times New Roman", Times, serif;
+  font-style: italic;
+  font-size: 2.2rem;
+  margin: 10px 0 8px;
+}
+.archive-back-link {
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+}
+.archive-header .hint { margin-bottom: 0; }
+.archive-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 24px;
+  font-size: 0.9rem;
+}
+.archive-table th {
+  text-align: left;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #83795f;
+  border-bottom: 1px solid var(--line);
+  padding: 8px 10px;
+}
+.archive-table td {
+  padding: 10px;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.archive-download-btn {
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 4px;
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.archive-download-btn:hover { background: var(--ink); color: var(--paper); }
 .extra-photo-remove:hover { background: var(--paper-dim); }

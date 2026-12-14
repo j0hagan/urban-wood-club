@@ -165,6 +165,19 @@ export default function App() {
   // fly to and open the popup for (see TreeMap.tsx's focusReportId prop).
   const [focusReportId, setFocusReportId] = useState<string | null>(null)
 
+  // Timeline feature (Sidebar.tsx's date picker -> TreeMap.tsx's diff
+  // rendering): null means "Live" (the only state that existed before this
+  // feature). historicalCounts is filled in by TreeMap once it's actually
+  // loaded and diffed the chosen snapshot - Sidebar shows it next to the
+  // picker; App only needs to ferry it between the two.
+  const [historicalDate, setHistoricalDate] = useState<string | null>(null)
+  const [historicalCounts, setHistoricalCounts] = useState<{
+    treesAdded: number
+    treesRemoved: number
+    permitsAdded: number
+    permitsRemoved: number
+  } | null>(null)
+
   function selectReport(id: string) {
     // Force the reports layer on first, so TreeMap has actually built a
     // marker for this id by the time the focus effect there runs.
@@ -296,6 +309,12 @@ export default function App() {
         onStartReport={startReport}
         showMapPanels={page === 'map'}
         onSelectReport={selectReport}
+        historicalDate={historicalDate}
+        onSelectHistoricalDate={(date) => {
+          setHistoricalDate(date)
+          if (!date) setHistoricalCounts(null)
+        }}
+        historicalCounts={historicalCounts}
       />
       <main className="map-area">
         {page === 'map' && (
@@ -309,9 +328,19 @@ export default function App() {
             onReportsChange={setCommunityReports}
             focusReportId={focusReportId}
             onFocusReportHandled={() => setFocusReportId(null)}
+            historicalDate={historicalDate}
+            onHistoricalCounts={setHistoricalCounts}
           />
         )}
         {page !== 'map' && <WipPage />}
+        {page === 'map' && historicalDate && (
+          <div className="banner timeline-banner">
+            Viewing the {historicalDate} archived snapshot, compared against today.{' '}
+            <button type="button" className="timeline-back-btn" onClick={() => setHistoricalDate(null)}>
+              Back to live
+            </button>
+          </div>
+        )}
         {/* Mobile-only: a compact Layers toggle living on the map itself,
             below the zoom control (see .map-layers-control in styles.css -
             hidden entirely above the 780px breakpoint, where the sidebar's
@@ -366,7 +395,7 @@ export default function App() {
         {page === 'map' && thanks && <div className="banner success">Thanks — your report is pending review.</div>}
         {step > 0 && (
           <ReportWizard
-            step={step}
+            step={step as 1 | 2 | 3}
             form={form}
             setForm={setForm}
             lat={lat}

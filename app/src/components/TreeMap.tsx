@@ -108,6 +108,14 @@ type Permit = {
   published_at?: string | null
   source_url?: string | null
   tier?: string | null
+  // The bekendmakingen publication id (or a manual entry's synthetic
+  // `manual-<id>`) - present on every permit (SELECT * includes it) but
+  // not otherwise used by this file, so it wasn't declared until the
+  // timeline feature below needed a diffing key that stays meaningful for
+  // a backfilled historical snapshot too (unlike the DB's own `id`, a
+  // pre-2026-12 snapshot built from an old export's spreadsheet never
+  // recorded that internal uuid - see Archive.tsx/the backfill script).
+  publication_id?: string
   // Populated only for a GRIB tree-by-tree inventory row (see
   // api/src/index.ts's POST /api/admin/inventory/import) - null/undefined
   // for Tier 2/3 and a plain one-off "+ Add by hand" record.
@@ -869,6 +877,8 @@ export default function TreeMap({
   onReportsChange,
   focusReportId,
   onFocusReportHandled,
+  historicalDate,
+  onHistoricalCounts,
 }: {
   layers: Layers
   pickMode: boolean
@@ -892,6 +902,17 @@ export default function TreeMap({
   // handled so the same click can be repeated later.
   focusReportId?: string | null
   onFocusReportHandled?: () => void
+  // Timeline feature (Sidebar.tsx's date picker, via App.tsx): a past
+  // archived date ('YYYY-MM-DD', matching /api/archive's list) to diff the
+  // live data against, or null/undefined for the normal live-only view.
+  // See the trees-circle effect and the permit-marker effect below for how
+  // the diff itself is rendered.
+  historicalDate?: string | null
+  // Reports how many trees/permits were added vs. removed vs. still here
+  // since historicalDate, once that snapshot has loaded - Sidebar.tsx shows
+  // these numbers next to the date picker. Fires with all-zero counts
+  // (and an empty object effectively) whenever historicalDate is cleared.
+  onHistoricalCounts?: (counts: { treesAdded: number; treesRemoved: number; permitsAdded: number; permitsRemoved: number } | null) => void
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
@@ -967,6 +988,15 @@ export default function TreeMap({
   const [trees, setTrees] = useState<Tree[]>([])
   const [permits, setPermits] = useState<Permit[]>([])
   const [reports, setReports] = useState<Report[]>([])
+  // Timeline feature: the archived snapshot historicalDate points at, once
+  // loaded. null (the default) means "no comparison active" - every effect
+  // below that reads these treats null as "render exactly like before this
+  // feature existed". A non-null empty array means the snapshot loaded but
+  // was genuinely empty, which is different from "still loading" (also
+  // represented as null) - fine here since there's no loading spinner to
+  // show either way.
+  const [historicalTrees, setHistoricalTrees] = useState<Tree[] | null>(null)
+  const [historicalPermits, setHistoricalPermits] = useState<Permit[] | null>(null)
   // Bumped on every 'style.load' (initial load AND every later setStyle
   // from the satellite toggle) so the trees-layer effect below knows to
   // re-check whether it needs to re-add its source/layer.
@@ -1057,6 +1087,61 @@ export default function TreeMap({
     fetch('/api/reports').then((r) => r.json()).then(setReports).catch(() => setReports([]))
   }, [refreshKey])
 
+  // Timeline feature: load the chosen archived date's trees/permits
+  // snapshot (see GET /api/archive/:date/snapshot in api/src/index.ts) so
+  // the effects below can diff it against the live data above. Clearing
+  // historicalDate (back to "Live") resets both back to null, which every
+  // reader below treats as "no comparison active".
+  useEffect(() => {
+    if (!historicalDate) {
+      setHistoricalTrees(null)
+      setHistoricalPermits(null)
+      return
+    }
+    let cancelled = false
+    fetch(`/api/archive/${historicalDate}/snapshot`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`snapshot fetch failed (${r.status})`)
+        return r.json()
+      })
+      .then((data: { trees?: Tree[]; permits?: Permit[] }) => {
+        if (cancelled) return
+        setHistoricalTrees(data.trees ?? [])
+        setHistoricalPermits(data.permits ?? [])
+      })
+      .catch(() => {
+        if (cancelled) return
+        setHistoricalTrees([])
+        setHistoricalPermits([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [historicalDate])
+
+  // Surfaces added/removed counts to Sidebar.tsx once both the live data
+  // and the chosen historical snapshot are in. Matches trees by `id`
+  // (stable - see the Tree id comment in the schema) and permits by
+  // `publication_id` (stable across a re-sync AND meaningful for an old,
+  // backfilled snapshot that never recorded the DB's own internal uuid -
+  // see the Permit.publication_id comment above).
+  useEffect(() => {
+    if (!historicalDate || historicalTrees == null || historicalPermits == null) {
+      onHistoricalCounts?.(null)
+      return
+    }
+    const liveTreeIds = new Set(trees.map((t) => t.id))
+    const histTreeIds = new Set(historicalTrees.map((t) => t.id))
+    const livePermitKeys = new Set(permits.map((p) => p.publication_id ?? p.id))
+    const histPermitKeys = new Set(historicalPermits.map((p) => p.publication_id ?? p.id))
+    onHistoricalCounts?.({
+      treesAdded: trees.filter((t) => !histTreeIds.has(t.id)).length,
+      treesRemoved: historicalTrees.filter((t) => !liveTreeIds.has(t.id)).length,
+      permitsAdded: permits.filter((p) => !histPermitKeys.has(p.publication_id ?? p.id)).length,
+      permitsRemoved: historicalPermits.filter((p) => !livePermitKeys.has(p.publication_id ?? p.id)).length,
+    })
+  }, [historicalDate, trees, permits, historicalTrees, historicalPermits, onHistoricalCounts])
+
   // Keep treesRef/permitsRef/reportsRef (see their declaration above) in
   // sync with the state they mirror, so the once-ever trees-circle click
   // handler and the chain-building in the permit/report marker loop below
@@ -1134,14 +1219,44 @@ export default function TreeMap({
     // package's ambient types, since that's not a declared dependency here
     // (maplibre-gl's own .d.ts pulls it in transitively, which isn't
     // reliable to depend on from our code without a real install to check).
-    const geojson = {
-      type: 'FeatureCollection',
-      features: trees.map((t) => ({
-        type: 'Feature',
-        geometry: { type: 'Point', coordinates: [t.lon, t.lat] },
-        properties: t,
-      })),
-    }
+    // Every feature gets a diffStatus property, read by this layer's own
+    // circle-color/circle-opacity paint expressions below: 'live' (no
+    // timeline comparison active - the only status that existed before
+    // this feature, and still the default look), 'unchanged'/'added' for
+    // a currently-live tree depending on whether historicalTrees also has
+    // it, and 'removed' for a tree the historical snapshot has but the
+    // live fetch doesn't (rendered at its old coordinates, since it's not
+    // in `trees` at all any more).
+    const geojson = historicalTrees
+      ? (() => {
+          const histIds = new Set(historicalTrees.map((t) => t.id))
+          const liveIds = new Set(trees.map((t) => t.id))
+          return {
+            type: 'FeatureCollection',
+            features: [
+              ...trees.map((t) => ({
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [t.lon, t.lat] },
+                properties: { ...t, diffStatus: histIds.has(t.id) ? 'unchanged' : 'added' },
+              })),
+              ...historicalTrees
+                .filter((t) => !liveIds.has(t.id))
+                .map((t) => ({
+                  type: 'Feature',
+                  geometry: { type: 'Point', coordinates: [t.lon, t.lat] },
+                  properties: { ...t, diffStatus: 'removed' },
+                })),
+            ],
+          }
+        })()
+      : {
+          type: 'FeatureCollection',
+          features: trees.map((t) => ({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [t.lon, t.lat] },
+            properties: { ...t, diffStatus: 'live' },
+          })),
+        }
 
     const source = map.getSource('trees') as maplibregl.GeoJSONSource | undefined
     if (source) {
@@ -1168,7 +1283,15 @@ export default function TreeMap({
       source: 'trees',
       paint: {
         'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2, 14, 3.2, 18, 5.5],
-        'circle-color': '#3f6b46', // keep in sync with --green in styles.css
+        // diffStatus (see the geojson build above) is 'live' outside the
+        // timeline feature - that and 'unchanged' both keep the original
+        // plain green. 'added' (live now, not in the historical snapshot)
+        // gets a blue that doesn't collide with any existing map color;
+        // 'removed' (in the snapshot, gone from the live fetch) keeps the
+        // same red already used for "felled" everywhere else in this app,
+        // at reduced opacity below so it reads as a ghost rather than a
+        // currently-standing tree.
+        'circle-color': ['match', ['get', 'diffStatus'], 'added', '#2f80ed', 'removed', '#c33a26', '#3f6b46'],
         'circle-stroke-width': 1,
         // Same reasoning as dotElement()'s ring below: a plain white stroke
         // looked artificial over aerial photography, but dropping it
@@ -1176,7 +1299,7 @@ export default function TreeMap({
         // green smudges - a dark ink ring reads better on satellite while
         // white still reads best on the flat CARTO basemap.
         'circle-stroke-color': isSatellite ? '#17130f' : '#fbfaf5',
-        'circle-opacity': 0.9,
+        'circle-opacity': ['match', ['get', 'diffStatus'], 'removed', 0.55, 0.9],
       },
     })
 
@@ -1226,7 +1349,9 @@ export default function TreeMap({
     // styleVersion: re-run after every setStyle() (the satellite toggle),
     // since that wipes any source/layer not declared in the new style -
     // this re-adds 'trees' from scratch each time, same as a fresh load.
-  }, [trees, mapLoaded, styleVersion])
+    // historicalTrees: re-run whenever the timeline selection changes (or
+    // clears), since that changes every feature's diffStatus above.
+  }, [trees, historicalTrees, mapLoaded, styleVersion])
 
   // toggle tree layer visibility
   useEffect(() => {
@@ -1256,6 +1381,15 @@ export default function TreeMap({
     // no-permit-needed gets the lighter one - both still just one
     // "Felling inventory" toggle. Keep colors in sync with
     // --yellow/--orange/--orange-light/--red in styles.css.
+    // Timeline feature: when a historical date is selected, a permit
+    // present now but absent from that snapshot gets a blue ring added
+    // (see the 'added' branch in dotElement's caller below) instead of its
+    // usual plain stroke - matched by publication_id, same reasoning as
+    // the Permit.publication_id comment above. Permits aren't diffed by
+    // color the way trees are (tier/status already carries real meaning in
+    // their color), just this extra ring.
+    const histPermitKeys = historicalPermits ? new Set(historicalPermits.map((p) => p.publication_id ?? p.id)) : null
+
     permits.forEach((p) => {
       if (p.lat == null || p.lon == null) return // not geocoded yet - still in the moderation queue
       const isManual = p.tier === 'manual'
@@ -1277,12 +1411,36 @@ export default function TreeMap({
       const generation = { current: 0 }
       const popup = registerPopup(new maplibregl.Popup({ maxWidth: '480px' }))
       popup.on('open', () => renderChainPopup(popup, chain, chainIndex, generation))
-      const marker = new maplibregl.Marker({ element: dotElement(color, isSatellite, map.getZoom()) })
-        .setLngLat([p.lon, p.lat])
-        .setPopup(popup)
-        .addTo(map)
+      const el = dotElement(color, isSatellite, map.getZoom())
+      if (histPermitKeys && !histPermitKeys.has(p.publication_id ?? p.id)) {
+        el.style.border = '2px solid #2f80ed' // new since the selected archived snapshot
+      }
+      const marker = new maplibregl.Marker({ element: el }).setLngLat([p.lon, p.lat]).setPopup(popup).addTo(map)
       markersRef.current.push(marker)
     })
+
+    // Ghost markers for a permit the historical snapshot has but the live
+    // fetch doesn't - muted grey, reduced opacity, no chain nav/popup (the
+    // record it referred to may no longer have a stable id to look anything
+    // up against, and this is meant as a quick "this used to be here" visual
+    // cue, not a fully interactive marker).
+    if (historicalPermits) {
+      const livePermitKeys = new Set(permits.map((p) => p.publication_id ?? p.id))
+      historicalPermits.forEach((p) => {
+        if (p.lat == null || p.lon == null) return
+        if (livePermitKeys.has(p.publication_id ?? p.id)) return
+        const isManual = p.tier === 'manual'
+        if (isManual ? !layers.inventory : !layers.permits) return
+        const el = dotElement('#9c9690', isSatellite, map.getZoom())
+        el.style.opacity = '0.6'
+        const popup = registerPopup(new maplibregl.Popup({ maxWidth: '480px' })).setHTML(
+          `<div class="tree-popup tree-popup-wide"><h3>${escapeHtml(p.title_en || p.title)}</h3>` +
+            `<div class="tree-popup-original">No longer in the current data - present in the ${escapeHtml(historicalDate ?? '')} snapshot.</div></div>`
+        )
+        const marker = new maplibregl.Marker({ element: el }).setLngLat([p.lon, p.lat]).setPopup(popup).addTo(map)
+        markersRef.current.push(marker)
+      })
+    }
 
     if (layers.reports) {
       reports.forEach((r) => {
@@ -1309,7 +1467,10 @@ export default function TreeMap({
     // styleVersion: re-run after every setStyle() (the satellite toggle) so
     // these markers get rebuilt with the right ring color for whichever
     // basemap is now showing - see dotElement()'s isSatellite param above.
-  }, [trees, permits, reports, layers.permits, layers.inventory, layers.reports, styleVersion])
+    // historicalPermits/historicalDate: re-run whenever the timeline
+    // selection changes, since that adds/removes the highlight ring and
+    // ghost markers above.
+  }, [trees, permits, reports, layers.permits, layers.inventory, layers.reports, styleVersion, historicalPermits, historicalDate])
 
   // Sidebar -> map: clicking a report in the always-visible community-report
   // feed (Sidebar.tsx) flies to its marker and opens its popup, the same

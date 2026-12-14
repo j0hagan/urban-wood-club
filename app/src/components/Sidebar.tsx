@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+
 type Layers = { trees: boolean; permits: boolean; inventory: boolean; reports: boolean }
 
 type ReportSummary = {
@@ -26,6 +28,12 @@ type Counts = {
   inventoryAlreadyFelled: number
 }
 
+// One entry per archived research-export snapshot (GET /api/archive in
+// api/src/index.ts) - oldest first, same order the API returns.
+type ArchiveEntry = { snapshot_date: string; tree_count: number; permit_count: number }
+
+type HistoricalCounts = { treesAdded: number; treesRemoved: number; permitsAdded: number; permitsRemoved: number }
+
 // The brand mark/wordmark/nav lives at the page level (App.tsx renders it
 // as a <header> overlapping both this sidebar and the map) - everything
 // else stays here: layer toggles with counts, the always-visible community
@@ -40,6 +48,9 @@ export default function Sidebar({
   reporting,
   showMapPanels,
   onSelectReport,
+  historicalDate,
+  onSelectHistoricalDate,
+  historicalCounts,
 }: {
   layers: Layers
   counts: Counts
@@ -54,9 +65,63 @@ export default function Sidebar({
   // Clicking a report in the feed below flies to it on the map and opens
   // its popup there (see TreeMap.tsx's focusReportId).
   onSelectReport?: (id: string) => void
+  // Timeline feature: the archived date currently being compared against
+  // (null = "Live"), the setter the date-picker below calls, and the
+  // added/removed counts TreeMap.tsx reports back once that comparison has
+  // loaded (null until then, or once historicalDate is cleared).
+  historicalDate?: string | null
+  onSelectHistoricalDate?: (date: string | null) => void
+  historicalCounts?: HistoricalCounts | null
 }) {
+  // Loaded once, map-wide - the same list both the date-picker below and
+  // the full /archive page (Archive.tsx) read from, just via separate
+  // fetches rather than threading it down from App.tsx, since nothing else
+  // in the app needs it.
+  const [availableDates, setAvailableDates] = useState<ArchiveEntry[]>([])
+  useEffect(() => {
+    if (!showMapPanels) return
+    fetch('/api/archive')
+      .then((r) => r.json())
+      .then(setAvailableDates)
+      .catch(() => setAvailableDates([]))
+  }, [showMapPanels])
+
   return (
     <aside className="sidebar">
+      {showMapPanels && availableDates.length > 0 && (
+        <section className="timeline-section">
+          <h2>Timeline</h2>
+          <label className="timeline-picker">
+            <span>Compare the map to:</span>
+            <select
+              value={historicalDate ?? 'live'}
+              onChange={(e) => onSelectHistoricalDate?.(e.target.value === 'live' ? null : e.target.value)}
+            >
+              <option value="live">Live (today)</option>
+              {availableDates.map((d) => (
+                <option key={d.snapshot_date} value={d.snapshot_date}>
+                  {d.snapshot_date} ({d.tree_count.toLocaleString()} trees)
+                </option>
+              ))}
+            </select>
+          </label>
+          {historicalDate && historicalCounts && (
+            <p className="hint small timeline-diff">
+              Since {historicalDate}: <strong>+{historicalCounts.treesAdded.toLocaleString()}</strong> new trees
+              {historicalCounts.treesRemoved > 0 && (
+                <> , <strong>&minus;{historicalCounts.treesRemoved.toLocaleString()}</strong> gone</>
+              )}
+              ; <strong>+{historicalCounts.permitsAdded.toLocaleString()}</strong> new felling permits.
+              <br />
+              <span className="swatch" style={{ background: '#2f80ed' }} /> added since then &nbsp;
+              <span className="swatch" style={{ background: '#c33a26', opacity: 0.55 }} /> gone since then
+            </p>
+          )}
+          <a className="timeline-archive-link" href="/archive">
+            View full export archive &amp; download Excel files &rarr;
+          </a>
+        </section>
+      )}
       {showMapPanels && (
         <section className="layers-section">
           <h2>Layers</h2>

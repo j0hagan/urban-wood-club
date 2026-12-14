@@ -22,6 +22,11 @@ Each run creates a new folder at the project root:
                                              to compute changes-since-last-
                                              export the next time you run
                                              this script
+        trees_snapshot.json,                compact data behind the two
+        permits_snapshot.json               above - also uploaded to the
+                                             site's own archive (see
+                                             upload_to_archive() below), not
+                                             just kept locally
 
 Requires openpyxl:  pip3 install openpyxl --break-system-packages
 
@@ -33,6 +38,17 @@ access to Cloudflare's API). This used to read the local `wrangler dev`
 sqlite file instead (fine for local testing, but never actually reflected
 the live site); swapped over once the site had a real remote database to
 read from, so this now shows what's actually live on urbanwood.club.
+
+ARCHIVE UPLOAD (added 2026-12-14): after building the workbook, this also
+uploads it - plus a compact JSON snapshot of the same trees/permits - to
+urbanwood.club's own research-export archive (POST /api/admin/snapshots in
+api/src/index.ts), so every quarter's export shows up at urbanwood.club/archive
+and the map's own Timeline picker can diff against it, not just whatever's
+sitting in this local exports/ folder. Needs the real ADMIN_TOKEN, read
+straight out of api/.dev.vars at runtime (never typed or hardcoded here) -
+if that file's missing, or the upload fails for any reason (offline, token
+not set yet, site unreachable), the script just prints a warning and carries
+on: the local .xlsx/summary.json are already saved by that point regardless.
 """
 
 import subprocess
@@ -53,6 +69,25 @@ EXPORTS_DIR = PROJECT_ROOT / "exports"
 # binding name ("DB"), the actual D1 database name `wrangler` identifies it
 # by on the command line.
 DB_NAME = "urban-wood-club"
+
+# Where the archive upload (see upload_to_archive() below) actually goes -
+# always production, since the whole point is a snapshot of what's live.
+SITE_BASE_URL = "https://urbanwood.club"
+
+# Mirrors api/src/index.ts's Tree/Permit JSON shapes closely enough for
+# app/src/components/TreeMap.tsx to reuse its existing types for a
+# historical snapshot the same way it already does for the live
+# /api/trees + /api/permits fetches.
+SNAPSHOT_TREES_COLUMNS = [
+    "id", "lat", "lon", "species_nl", "species_lat", "is_monumental",
+    "planted_year", "height_class", "diameter_cm", "neighborhood",
+    "site_type", "management_group", "notes",
+]
+SNAPSHOT_PERMITS_COLUMNS = [
+    "id", "publication_id", "lat", "lon", "title", "title_en", "status",
+    "tier", "address", "tree_count", "species", "reason", "published_at",
+    "source_url",
+]
 
 HEADER_FILL = PatternFill(start_color="2F5233", end_color="2F5233", fill_type="solid")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
@@ -198,6 +233,83 @@ def gather_tree_stats():
     }
 
 
+def build_trees_snapshot():
+    """Compact trees data for the archive/timeline (not the full-width
+    xlsx row shape) - just what TreeMap.tsx's diff rendering and popups
+    actually need."""
+    rows = d1_query(f"SELECT {', '.join(SNAPSHOT_TREES_COLUMNS)} FROM trees")
+    return rows  # already a list of {column: value} dicts, same shape /api/trees returns
+
+
+def build_permits_snapshot():
+    """Compact felling-permits data, approved + geocoded only - matches
+    what the public /api/permits endpoint actually renders on the map, so
+    a historical comparison is apples-to-apples with what the live map
+    showed at the time."""
+    rows = d1_query(
+        f"SELECT {', '.join(SNAPSHOT_PERMITS_COLUMNS)} FROM felling_permits "
+        "WHERE review_status = 'approved' AND lat IS NOT NULL AND lon IS NOT NULL"
+    )
+    return rows
+
+
+def read_admin_token():
+    """Reads ADMIN_TOKEN straight out of api/.dev.vars at runtime - never
+    hardcoded here, never printed. Returns None (not an error) if the file
+    or the line isn't there, so a missing token just skips the upload."""
+    dev_vars = API_DIR / ".dev.vars"
+    if not dev_vars.exists():
+        return None
+    for line in dev_vars.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("ADMIN_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def upload_to_archive(run_date, xlsx_path, trees_snapshot, permits_snapshot, out_dir):
+    """Uploads this run's workbook + a compact trees/permits snapshot to
+    urbanwood.club's own archive (POST /api/admin/snapshots), so it shows
+    up at urbanwood.club/archive and the map's Timeline picker can diff
+    against it. Best-effort: prints a warning and returns on any failure
+    rather than raising - the local .xlsx/summary.json this script already
+    wrote are not affected either way."""
+    token = read_admin_token()
+    if not token:
+        print(f"Skipping archive upload: no ADMIN_TOKEN found in {API_DIR / '.dev.vars'}.")
+        return
+
+    trees_json_path = out_dir / "trees_snapshot.json"
+    permits_json_path = out_dir / "permits_snapshot.json"
+    trees_json_path.write_text(json.dumps(trees_snapshot))
+    permits_json_path.write_text(json.dumps(permits_snapshot))
+
+    result = subprocess.run(
+        [
+            "curl", "-s", "-X", "POST", f"{SITE_BASE_URL}/api/admin/snapshots",
+            "-H", f"Authorization: Bearer {token}",
+            "-F", f"date={run_date}",
+            "-F", f"xlsx=@{xlsx_path}",
+            "-F", f"trees=@{trees_json_path};type=application/json",
+            "-F", f"permits=@{permits_json_path};type=application/json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        response = json.loads(result.stdout)
+    except (json.JSONDecodeError, ValueError):
+        response = None
+
+    if response and response.get("ok"):
+        print(f"Uploaded to the site's archive: {SITE_BASE_URL}/archive ({run_date}).")
+    else:
+        print(
+            "Archive upload did not succeed (the local .xlsx above is still saved fine) - "
+            f"response: {result.stdout.strip() or result.stderr.strip()}"
+        )
+
+
 def find_previous_summary(before_date_str):
     if not EXPORTS_DIR.exists():
         return None
@@ -329,6 +441,10 @@ def main():
 
     xlsx_path = out_dir / f"urban-wood-club-{run_date}.xlsx"
     wb.save(xlsx_path)
+
+    trees_snapshot = build_trees_snapshot()
+    permits_snapshot = build_permits_snapshot()
+    upload_to_archive(run_date, xlsx_path, trees_snapshot, permits_snapshot, out_dir)
 
     summary = {
         "run_date": run_date,
